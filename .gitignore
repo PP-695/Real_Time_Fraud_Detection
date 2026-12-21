@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.env
+.vscode/
+.idea/
+*.log
+Syn_dataset.zip
+Syn_dataset/
+.claude
+..gitignore.swp
+claude_context.txt
