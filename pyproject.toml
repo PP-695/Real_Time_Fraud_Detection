@@ -1,0 +1,19 @@
+# Tooling config only -- the services are separate Docker images, each with
+# its own pinned requirements.txt.
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = ["*.ipynb"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = [
+    "B904",  # `raise ... from err` inside except: not needed for these re-raises
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["common"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

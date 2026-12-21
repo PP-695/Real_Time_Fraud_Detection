@@ -1,0 +1,8 @@
+pytest==8.4.2
+fakeredis==2.32.1
+redis==7.1.0
+kafka-python==2.3.3
+xgboost==3.2.0
+numpy==2.2.6
+ruff==0.14.1
+clickhouse-connect==0.10.0

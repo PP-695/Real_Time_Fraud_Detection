@@ -1,3 +1,71 @@
+# Shared settings for the application services (YAML anchors; see the
+# "Application services" section below).
+x-app: &app
+  depends_on:
+    kafka-init:
+      condition: service_completed_successfully
+  networks:
+    - fraud-net
+  restart: unless-stopped
+
+x-kafka-env: &kafka-env
+  KAFKA_BROKER: kafka:9092,kafka-2:9092
+
+x-clickhouse-env: &clickhouse-env
+  CLICKHOUSE_HOST: clickhouse
+  CLICKHOUSE_PORT: "8123"
+
+x-producer-env: &producer-env
+  <<: *kafka-env
+  TOPIC_RAW: transactions.raw
+  TOPIC_GROUND_TRUTH: ground_truth
+  TX_PER_SECOND: "${TX_PER_SECOND:-12}"
+  GT_DELAY_MIN_SECONDS: "5"
+  GT_DELAY_MAX_SECONDS: "30"
+
+x-feature-env: &feature-env
+  <<: *kafka-env
+  TOPIC_RAW: transactions.raw
+  TOPIC_FEATURES: transactions.features
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+
+x-ml-env: &ml-env
+  <<: [*kafka-env, *clickhouse-env]
+  TOPIC_FEATURES: transactions.features
+
+x-evaluation-env: &evaluation-env
+  <<: [*kafka-env, *clickhouse-env]
+  TOPIC_GROUND_TRUTH: ground_truth
+
+x-feature-service: &feature-service
+  <<: *app
+  image: fraud-feature-service:latest
+  depends_on:
+    kafka-init:
+      condition: service_completed_successfully
+    redis:
+      condition: service_started
+
+x-clickhouse-app: &clickhouse-app
+  <<: *app
+  depends_on:
+    kafka-init:
+      condition: service_completed_successfully
+    clickhouse:
+      condition: service_started
+
+x-ml-service: &ml-service
+  <<: *clickhouse-app
+  image: fraud-ml-service:latest
+  volumes:
+    - ./ml_service/fraud_detection_model.json:/app/fraud_model.json:ro
+    - ./ml_service/model_metadata.json:/app/model_metadata.json:ro
+
+x-evaluation-service: &evaluation-service
+  <<: *clickhouse-app
+  image: fraud-evaluation-service:latest
+
 services:
   # Heap sizes below are deliberately small -- this stack runs 15 containers
   # (3 JVMs here + ClickHouse + Grafana + 8 Python services) and the host has
@@ -17,6 +85,7 @@ services:
     ports:
       - "2181:2181"
     mem_limit: 384m
+    restart: unless-stopped
     networks:
       - fraud-net
 
@@ -43,6 +112,7 @@ services:
       KAFKA_DEFAULT_REPLICATION_FACTOR: 2
       KAFKA_HEAP_OPTS: "-Xmx512M -Xms512M"
     mem_limit: 768m
+    restart: unless-stopped
     networks:
       - fraud-net
 
@@ -63,6 +133,7 @@ services:
       KAFKA_DEFAULT_REPLICATION_FACTOR: 2
       KAFKA_HEAP_OPTS: "-Xmx512M -Xms512M"
     mem_limit: 768m
+    restart: unless-stopped
     networks:
       - fraud-net
 
@@ -74,8 +145,8 @@ services:
   # groups below).
   kafka-init:
     build:
-      context: ./kafka_init
-      dockerfile: Dockerfile
+      context: .
+      args: {SERVICE: kafka_init, SCRIPT: create_topics.py}
     container_name: kafka-init
     depends_on:
       - kafka
@@ -85,11 +156,18 @@ services:
     networks:
       - fraud-net
 
+  # Redis holds every user's feature history. appendonly + a named volume
+  # mean a restart (or host reboot) doesn't silently reset all users to
+  # "first transaction", which would skew every feature until it re-warms.
   redis:
     image: redis:7
     container_name: redis
+    command: ["redis-server", "--appendonly", "yes"]
     ports:
       - "6379:6379"
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
     networks:
       - fraud-net
 
@@ -102,11 +180,13 @@ services:
     volumes:
       - clickhouse_data:/var/lib/clickhouse
       - ./clickhouse/init.sql:/docker-entrypoint-initdb.d/init.sql
+      - ./clickhouse/low_memory.xml:/etc/clickhouse-server/config.d/low_memory.xml:ro
     ulimits:
       nofile:
         soft: 262144
         hard: 262144
-    mem_limit: 768m
+    mem_limit: 1g
+    restart: unless-stopped
     networks:
       - fraud-net
 
@@ -131,191 +211,114 @@ services:
     restart: unless-stopped
 
   # ---------------------------------------------------------------------
-  # Transaction Producers (x2) -- plain Kafka producers, no consumer group.
-  # Publish to transactions.raw AND (after a simulated confirmation delay)
-  # directly to ground_truth -- see producer/faker_producer.py for why a
-  # separate "ground truth producer" service would just be pointless
-  # indirection here.
+  # Application services. Each runs as 2 instances that differ only in
+  # INSTANCE_ID (and, for producers, the user_id range), so the shared
+  # settings live in the x-* blocks at the bottom of this file.
   # ---------------------------------------------------------------------
+
+  # Transaction producers -- plain Kafka producers, no consumer group.
+  # Every transaction is keyed by user_id, so a given user's transactions
+  # always land on the same partition, in order. Each producer also sends
+  # the delayed ground-truth label itself (no separate service needed: each
+  # producer only labels the transactions it created).
+  # Rate is per producer: TX_PER_SECOND=250 docker compose up -d => ~500/s.
   producer-1:
-    build:
-      context: ./producer
-      dockerfile: Dockerfile
-    image: fraud-producer:latest
-    container_name: producer-1
-    depends_on:
-      kafka-init:
-        condition: service_completed_successfully
-    environment:
-      KAFKA_BROKER: kafka:9092,kafka-2:9092
-      TOPIC_RAW: transactions.raw
-      TOPIC_GROUND_TRUTH: ground_truth
-      INSTANCE_ID: producer-1
-      TX_PER_SECOND: "12"
-      GT_DELAY_MIN_SECONDS: "5"
-      GT_DELAY_MAX_SECONDS: "30"
-      USER_ID_MIN: "100"
-      USER_ID_MAX: "124"
-    networks:
-      - fraud-net
-    restart: unless-stopped
-
-  producer-2:
-    image: fraud-producer:latest
-    container_name: producer-2
-    depends_on:
-      kafka-init:
-        condition: service_completed_successfully
-    environment:
-      KAFKA_BROKER: kafka:9092,kafka-2:9092
-      TOPIC_RAW: transactions.raw
-      TOPIC_GROUND_TRUTH: ground_truth
-      INSTANCE_ID: producer-2
-      TX_PER_SECOND: "12"
-      GT_DELAY_MIN_SECONDS: "5"
-      GT_DELAY_MAX_SECONDS: "30"
-      USER_ID_MIN: "125"
-      USER_ID_MAX: "150"
-    networks:
-      - fraud-net
-    restart: unless-stopped
-
-  # ---------------------------------------------------------------------
-  # Feature Engineering Service (x2) -- consumer group: feature-service-group
-  # transactions.raw -> (Redis-backed per-user features) -> transactions.features
-  # ---------------------------------------------------------------------
-  feature-service-1:
+    <<: *app
     build:
       context: .
-      dockerfile: feature_service/Dockerfile
-    image: fraud-feature-service:latest
-    container_name: feature-service-1
-    depends_on:
-      kafka-init:
-        condition: service_completed_successfully
-      redis:
-        condition: service_started
+      args: {SERVICE: producer, SCRIPT: producer.py}
+    image: fraud-producer:latest
+    container_name: producer-1
     environment:
-      KAFKA_BROKER: kafka:9092,kafka-2:9092
-      TOPIC_RAW: transactions.raw
-      TOPIC_FEATURES: transactions.features
-      REDIS_HOST: redis
-      REDIS_PORT: "6379"
+      <<: *producer-env
+      INSTANCE_ID: producer-1
+      USER_ID_MIN: "100"
+      USER_ID_MAX: "124"
+
+  producer-2:
+    <<: *app
+    image: fraud-producer:latest
+    container_name: producer-2
+    environment:
+      <<: *producer-env
+      INSTANCE_ID: producer-2
+      USER_ID_MIN: "125"
+      USER_ID_MAX: "150"
+
+  # Feature service -- consumer group feature-service-group.
+  # transactions.raw -> (Redis-backed per-user features) -> transactions.features
+  feature-service-1:
+    <<: *feature-service
+    build:
+      context: .
+      args: {SERVICE: feature_service, SCRIPT: feature_service.py}
+    container_name: feature-service-1
+    environment:
+      <<: *feature-env
       INSTANCE_ID: feature-service-1
-    networks:
-      - fraud-net
-    restart: unless-stopped
 
   feature-service-2:
-    image: fraud-feature-service:latest
+    <<: *feature-service
     container_name: feature-service-2
-    depends_on:
-      kafka-init:
-        condition: service_completed_successfully
-      redis:
-        condition: service_started
     environment:
-      KAFKA_BROKER: kafka:9092,kafka-2:9092
-      TOPIC_RAW: transactions.raw
-      TOPIC_FEATURES: transactions.features
-      REDIS_HOST: redis
-      REDIS_PORT: "6379"
+      <<: *feature-env
       INSTANCE_ID: feature-service-2
-    networks:
-      - fraud-net
-    restart: unless-stopped
 
-  # ---------------------------------------------------------------------
-  # ML Inference Service (x2) -- consumer group: ml-service-group
+  # ML inference service -- consumer group ml-service-group.
   # transactions.features -> XGBoost (in-process, no REST) -> fraud.predictions
-  # ---------------------------------------------------------------------
   ml-service-1:
+    <<: *ml-service
     build:
-      context: ./ml_service
-      dockerfile: Dockerfile
-    image: fraud-ml-service:latest
+      context: .
+      args: {SERVICE: ml_service, SCRIPT: ml_inference_service.py}
     container_name: ml-service-1
-    depends_on:
-      kafka-init:
-        condition: service_completed_successfully
-      clickhouse:
-        condition: service_started
     environment:
-      KAFKA_BROKER: kafka:9092,kafka-2:9092
-      TOPIC_FEATURES: transactions.features
-      CLICKHOUSE_HOST: clickhouse
-      CLICKHOUSE_PORT: "8123"
+      <<: *ml-env
       INSTANCE_ID: ml-service-1
-    volumes:
-      - ./ml_service/fraud_detection_model.json:/app/fraud_model.json:ro
-      - ./ml_service/model_metadata.json:/app/model_metadata.json:ro
-    networks:
-      - fraud-net
-    restart: unless-stopped
 
   ml-service-2:
-    image: fraud-ml-service:latest
+    <<: *ml-service
     container_name: ml-service-2
-    depends_on:
-      kafka-init:
-        condition: service_completed_successfully
-      clickhouse:
-        condition: service_started
     environment:
-      KAFKA_BROKER: kafka:9092,kafka-2:9092
-      TOPIC_FEATURES: transactions.features
-      CLICKHOUSE_HOST: clickhouse
-      CLICKHOUSE_PORT: "8123"
+      <<: *ml-env
       INSTANCE_ID: ml-service-2
-    volumes:
-      - ./ml_service/fraud_detection_model.json:/app/fraud_model.json:ro
-      - ./ml_service/model_metadata.json:/app/model_metadata.json:ro
-    networks:
-      - fraud-net
-    restart: unless-stopped
 
-  # ---------------------------------------------------------------------
-  # Evaluation Service (x2) -- consumer group: evaluation-service-group
+  # Evaluation service -- consumer group evaluation-service-group.
   # ground_truth -> lookup fraud.predictions by transaction_id -> fraud.evaluation
-  # ---------------------------------------------------------------------
   evaluation-service-1:
+    <<: *evaluation-service
     build:
-      context: ./evaluation_service
-      dockerfile: Dockerfile
-    image: fraud-evaluation-service:latest
+      context: .
+      args: {SERVICE: evaluation_service, SCRIPT: evaluation_service.py}
     container_name: evaluation-service-1
-    depends_on:
-      kafka-init:
-        condition: service_completed_successfully
-      clickhouse:
-        condition: service_started
     environment:
-      KAFKA_BROKER: kafka:9092,kafka-2:9092
-      TOPIC_GROUND_TRUTH: ground_truth
-      CLICKHOUSE_HOST: clickhouse
-      CLICKHOUSE_PORT: "8123"
+      <<: *evaluation-env
       INSTANCE_ID: evaluation-service-1
-    networks:
-      - fraud-net
-    restart: unless-stopped
 
   evaluation-service-2:
-    image: fraud-evaluation-service:latest
+    <<: *evaluation-service
     container_name: evaluation-service-2
-    depends_on:
-      kafka-init:
-        condition: service_completed_successfully
-      clickhouse:
-        condition: service_started
     environment:
-      KAFKA_BROKER: kafka:9092,kafka-2:9092
-      TOPIC_GROUND_TRUTH: ground_truth
-      CLICKHOUSE_HOST: clickhouse
-      CLICKHOUSE_PORT: "8123"
+      <<: *evaluation-env
       INSTANCE_ID: evaluation-service-2
+
+  # ---------------------------------------------------------------------
+  # Benchmark (on demand only -- not started by a plain `docker compose up`):
+  #   docker compose run --rm benchmark --duration 120
+  # Measures throughput, end-to-end latency percentiles, consumer lag and
+  # live model metrics. See BENCHMARKS.md.
+  # ---------------------------------------------------------------------
+  benchmark:
+    build:
+      context: .
+      dockerfile: scripts/Dockerfile.benchmark
+    profiles: ["tools"]
+    environment:
+      <<: [*kafka-env, *clickhouse-env]
+    volumes:
+      - ./benchmarks:/app/benchmarks
     networks:
       - fraud-net
-    restart: unless-stopped
 
 networks:
   fraud-net:
@@ -324,3 +327,4 @@ networks:
 volumes:
   clickhouse_data:
   grafana_data:
+  redis_data:

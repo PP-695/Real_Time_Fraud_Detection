@@ -1,0 +1,10 @@
+# Every image builds from the repo root; keep the context small.
+.git
+Syn_dataset/
+Syn_dataset.zip
+*.ipynb
+*.png
+*.md
+benchmarks/
+tests/
+**/__pycache__

@@ -1,2 +1,2 @@
-kafka-python
-clickhouse-connect
+kafka-python==2.3.3
+clickhouse-connect==0.10.0

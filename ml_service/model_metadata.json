@@ -30,8 +30,10 @@
         "merchant_frequency",
         "is_new_merchant"
     ],
-    "optimal_threshold": 0.7867072224617004,
+    "optimal_threshold": 0.7029488682746887,
     "scale_pos_weight": 6.658336098843591,
+    "best_iteration": 16,
+    "n_trees": 17,
     "training_params": {
         "max_depth": 6,
         "min_child_weight": 5,
@@ -44,33 +46,40 @@
         "reg_alpha": 0.1,
         "reg_lambda": 1.0,
         "scale_pos_weight": 6.658336098843591,
-        "device": "cuda",
+        "device": "cpu",
         "random_state": 42,
         "eval_metric": "auc",
         "early_stopping_rounds": 30
     },
     "performance": {
-        "test_auc": 0.8419352909858958,
-        "test_ap": 0.4604691826566826,
-        "optimal_f1": 0.43220821472143145,
-        "optimal_recall": 0.8064956746091971,
-        "optimal_precision": 0.2952058218987834,
-        "fraud_detection_rate": 0.808939393939394,
-        "false_alarm_rate": 0.2917511520737327
+        "test_auc": 0.8423299303519061,
+        "test_ap": 0.46159649323101576,
+        "optimal_f1": 0.43173617690338445,
+        "optimal_recall": 0.8126422825921992,
+        "optimal_precision": 0.29395295215613076,
+        "fraud_detection_rate": 0.815,
+        "false_alarm_rate": 0.29648617511520736
     },
+    "notebook_threshold": 0.5000000000000001,
     "performance_live_2pct": {
-        "threshold": 0.7867072224617004,
-        "precision": 0.13871203671871063,
-        "recall": 0.3207121172827264,
-        "f1": 0.19366256911480464,
+        "threshold": 0.7029488682746887,
+        "precision": 0.1389002036659878,
+        "recall": 0.275,
+        "f1": 0.18457374830852505,
+        "fpr": 0.0347926267281106,
+        "evaluated_on": "test split (last 20% by time), re-projected to live prevalence",
+        "threshold_selected_on": "validation split (60-80% by time)",
+        "test_roc_auc": 0.8423299303519061,
+        "test_average_precision_at_training_prevalence": 0.46159649323101576,
         "prevalence_assumed": 0.02,
         "precision_floor_used": 0.1,
-        "selection_rule": "max F1 subject to precision >= 0.1",
-        "old_threshold_under_same_prevalence": {
-            "threshold": 0.5099958181381226,
-            "precision": 0.053800597164929874,
-            "recall": 0.8162346874952328,
-            "f1": 0.1009474314162472
+        "selection_rule": "max F1 on validation subject to precision >= 0.1",
+        "notebook_threshold_under_same_prevalence": {
+            "threshold": 0.5000000000000001,
+            "precision": 0.05311930029277113,
+            "recall": 0.815,
+            "f1": 0.0997379731656888,
+            "fpr": 0.29648617511520736
         }
     }
 }

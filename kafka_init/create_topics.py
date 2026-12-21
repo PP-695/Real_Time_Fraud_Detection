@@ -10,11 +10,14 @@ TOPICS = [
     NewTopic("transactions.raw", num_partitions=2, replication_factor=2),
     NewTopic("transactions.features", num_partitions=2, replication_factor=2),
     NewTopic("ground_truth", num_partitions=2, replication_factor=2),
+    # Dead-letter queue shared by all stages; each record says which stage
+    # rejected it and why (see common/kafka_utils.py:DeadLetterQueue).
+    NewTopic("dead_letter", num_partitions=1, replication_factor=2),
 ]
 
 
 def connect():
-    for _ in range(20):
+    for _ in range(30):
         try:
             return KafkaAdminClient(bootstrap_servers=KAFKA_BROKER)
         except KafkaError:
