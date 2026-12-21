@@ -1,4 +1,4 @@
-kafka-python
-xgboost
-numpy
-clickhouse-connect
+kafka-python==2.3.3
+xgboost==3.2.0
+numpy==2.2.6
+clickhouse-connect==0.10.0

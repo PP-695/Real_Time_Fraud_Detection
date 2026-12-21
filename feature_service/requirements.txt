@@ -1,2 +1,2 @@
-kafka-python
-redis
+kafka-python==2.3.3
+redis==7.1.0

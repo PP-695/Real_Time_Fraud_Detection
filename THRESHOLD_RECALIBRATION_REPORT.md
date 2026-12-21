@@ -2,7 +2,12 @@
 
 > Answers one question: **why did live precision/recall (~84% recall, ~6% precision) look so different from the numbers in the notebook (~81% recall, ~30% precision), and what exactly was changed to fix it?**
 
-**Short answer:** nothing about the trained model changed. One number — the decision threshold used to turn a probability into a "fraud" flag — was recalibrated because the training data's fraud rate (13%) doesn't match live traffic's fraud rate (2%), which is a base-rate mismatch, not a modeling error. No retraining was needed or performed.
+**Short answer:** the training data's fraud rate (13%) doesn't match live traffic's fraud rate (2%). That is a base-rate mismatch, not a modeling error, so the fix is to move the decision threshold, not to change the model.
+
+> **Revision (Dec 2026).** A review found three methodology bugs in the first version of this analysis, all now fixed. The conclusions above still hold; the numbers below are the corrected ones.
+> 1. **Early stopping used the test set.** The notebook's `eval_set` ended with `(X_test, y_test)`, and XGBoost early-stops on the last entry, so the test set chose the number of trees. It now early-stops on the validation set and the model was retrained (best iteration 16, 17 trees).
+> 2. **The served model was not the evaluated model.** The old model file held 39 trees but `best_iteration` was 8. The notebook's sklearn wrapper scored with 9 trees; the ML service's raw `Booster.predict()` scored with all 39. The notebook now saves only the best trees, and `common/model.py` applies `iteration_range` as a guard.
+> 3. **The threshold was selected on data the model had trained on.** `recalibrate_threshold.py` scored all 500k rows, 60% of which were training rows. It now **selects** the threshold on the validation split and **reports** it on the held-out test split only.
 
 ---
 
@@ -10,14 +15,14 @@
 
 | | Recall | Precision |
 |---|---|---|
-| Notebook (`fraud-detection-xgboost.ipynb`, test set) | 80.65% | 29.52% |
-| Live pipeline (observed) | ~84% | ~6% |
+| Notebook (`fraud-detection-xgboost.ipynb`, test set, 13% fraud) | 81.3% | 29.4% |
+| Live pipeline at the notebook threshold (observed, 2% fraud) | ~84% | ~6% |
 
 Recall roughly matched. Precision collapsed. That asymmetry is the clue.
 
 ## 2. Root cause: training data and live data have different fraud rates
 
-**Proof — training/test data fraud rate**, from the notebook's own split cell (`fraud-detection-xgboost.ipynb`, cell `fde050e9`):
+From the notebook's own time-based split:
 
 ```
 Training Set:   Fraud rate: 13.06%
@@ -25,84 +30,55 @@ Validation Set: Fraud rate: 13.18%
 Test Set:       Fraud rate: 13.20%
 ```
 
-Traced upstream to `Syn_dataset/dataset_generator.py:274`:
-```python
-# Inject 5% fraud
-is_synthetic_fraud = random.random() < 0.05
-```
-This 5% gate, combined with the probabilistic fraud-score labeling and noise injection right after it (lines 296-305), is what produces the ~13% final `fraud_label` rate seen in the CSV.
-
-**Proof — live traffic fraud rate**, from `producer/faker_producer.py:115`:
+Live traffic, from `producer/producer.py`:
 ```python
 is_fraud = random.random() < 0.02
 ```
 
-So the model was thresholded on a validation set with **13% fraud**, then deployed against traffic with **2% fraud** — a 6.5x difference in how many legitimate transactions surround every fraud case.
+So the threshold was tuned on a validation set with **13% fraud**, then deployed against traffic with **2% fraud**: about 6.5x more legitimate transactions around every fraud case.
 
 ## 3. Why this explains precision collapsing but not recall
 
-- **Recall** = TP / (TP + FN) — computed only over actual fraud rows. It doesn't care how many legitimate transactions exist alongside them, so it transfers from a 13%-fraud test set to a 2%-fraud live stream almost unchanged. (80.65% notebook vs. ~84% live — consistent.)
-- **Precision** = TP / (TP + FP) — FP count scales with how many legitimate transactions the model sees, which scales with how rare fraud actually is. The same true-positive-rate/false-positive-rate behavior produces a *much* worse precision when fraud is rarer.
+- **Recall** = TP / (TP + FN) is computed only over actual fraud rows. It doesn't care how many legitimate transactions surround them, so it transfers between fraud rates almost unchanged.
+- **Precision** = TP / (TP + FP). The FP count scales with the number of legitimate transactions, so the same model at the same threshold has much worse precision when fraud is rarer.
 
-This isn't a rule of thumb, it's exact — via Bayes' theorem:
+This is exact, via Bayes' theorem:
 ```
 precision(π) = (π · TPR) / (π · TPR + (1 - π) · FPR)
 ```
-where π is the fraud prevalence, and TPR/FPR are the model's true/false positive rates at a given threshold (these *are* prevalence-invariant, since they're computed conditional on the true class).
+where π is the fraud prevalence and TPR/FPR are the model's true/false positive rates at a threshold. TPR and FPR don't depend on prevalence, because each is computed within one true class.
 
-**Proof this is the actual explanation, not just a plausible story** — reprojecting the *old* threshold (0.51)'s TPR/FPR from 13% down to the real 2% live prevalence gives:
+**Check:** re-projecting the notebook threshold (0.50) from 13% to 2% prevalence on the test split gives **precision 5.3%, recall 81.5%**, which matches the ~6% / ~84% seen live.
 
-```
-precision(0.02) = 5.38%
-recall(0.02)    = 81.6%
-```
+## 4. What was changed
 
-That's your reported ~84% recall / ~6% precision, reproduced almost exactly from the notebook's own model, with no retraining — just re-deriving what precision *should* be at the real-world base rate. (Full numbers in `ml_service/model_metadata.json` → `performance_live_2pct.old_threshold_under_same_prevalence`.)
+`scripts/recalibrate_threshold.py` reloads the trained model and, without calling `.fit()`:
 
-## 4. What was actually changed
+1. scores the **validation** split (rows 60–80% by time), builds the ROC curve, re-projects precision at every threshold to 2% prevalence, and picks the threshold with the best F1 subject to precision ≥ 10% (`PRECISION_FLOOR`, configurable);
+2. scores the **test** split (last 20% by time) and reports precision/recall/F1 at that threshold, re-projected the same way.
 
-**One field**, via `scripts/recalibrate_threshold.py`. Full diff of `ml_service/model_metadata.json`:
+It writes the result to `ml_service/model_metadata.json`: `optimal_threshold` is the threshold the ML service uses, `notebook_threshold` keeps the original, and `performance_live_2pct` holds the test-split numbers.
 
-```diff
--    "optimal_threshold": 0.5100000000000001,
-+    "optimal_threshold": 0.7867072224617004,
-     "scale_pos_weight": 6.658336098843591,
-     ...
-+    "performance_live_2pct": {
-+        "threshold": 0.7867072224617004,
-+        "precision": 0.13871203671871063,
-+        "recall": 0.3207121172827264,
-+        "f1": 0.19366256911480464,
-+        "prevalence_assumed": 0.02,
-+        "precision_floor_used": 0.1,
-+        "selection_rule": "max F1 subject to precision >= 0.1",
-+        "old_threshold_under_same_prevalence": {
-+            "threshold": 0.5099958181381226,
-+            "precision": 0.053800597164929874,
-+            "recall": 0.8162346874952328,
-+            "f1": 0.1009474314162472
-+        }
-+    }
+```bash
+docker build -t fraud-training -f scripts/Dockerfile.training scripts/
+docker run --rm -v "$(pwd):/work" fraud-training python scripts/recalibrate_threshold.py
 ```
 
-**What did *not* change** (verifiable via `git status` / `git log`):
-- `ml_service/fraud_detection_model.json` (the actual XGBoost weights) — no uncommitted diff, untouched since it was first committed (`56bd0fc`).
-- Feature engineering, training hyperparameters, `scale_pos_weight`, the training data itself — all untouched.
-- The model's ranking ability (AUC ≈ 0.84) — untouched, since AUC/TPR/FPR don't depend on the classification threshold at all.
+## 5. Metrics: before vs. after, at 2% live prevalence (test split)
 
-The recalibration script (`scripts/recalibrate_threshold.py`) reloads the *existing* model, re-scores the held-out test set, builds the ROC curve, reprojects precision at each threshold to the real 2% prevalence via the formula above, then picks the threshold that maximizes F1 subject to a minimum precision floor (10%, configurable via `PRECISION_FLOOR`). It does not call `.fit()` anywhere — this is threshold selection, not training.
-
-## 5. Metrics: before vs. after, at real 2% live prevalence
-
-| Threshold | Precision | Recall | F1 | Note |
+| Threshold | Precision | Recall | F1 | False-positive rate |
 |---|---|---|---|---|
-| 0.51 (old, notebook default) | 5.4% | 81.6% | 10.1% | What you were observing live |
-| 0.7867 (recalibrated) | 13.9% | 32.1% | 19.4% | Current live setting |
+| 0.50 (notebook) | 5.3% | 81.5% | 0.100 | 29.6% |
+| **0.703 (recalibrated, live setting)** | **13.9%** | **27.5%** | **0.185** | **3.5%** |
 
-This is a real trade-off, not free lunch: the recalibrated threshold roughly **doubles alert precision** (fewer wasted investigations) at the cost of **dropping recall from ~82% to ~32%** (missing more actual fraud). Both numbers above are honest, live-prevalence-correct estimates from the same underlying model — pick whichever operating point matches your risk tolerance. If you want recall back near 80%+, the precision floor would need to come down toward ~5%, which is mathematically what the old threshold already was doing.
+Test ROC-AUC is **0.842** either way; the threshold doesn't change how well the model ranks transactions.
 
-## 6. Why retraining wasn't necessary (and wouldn't have fixed this)
+This is a real trade-off, not a free win. The recalibrated threshold cuts false alarms from about 30% of legitimate transactions to 3.5% and raises precision 2.6x, but recall drops from about 82% to 28%. Both rows are honest estimates from the same model; which one is "right" depends on the cost of a missed fraud versus a manual review. To get recall back near 80%, the precision floor has to come down to about 5%, which is where the old threshold already was.
 
-The problem was never the model's ability to separate fraud from non-fraud (AUC 0.84, unaffected by any of this). It was that the threshold-selection step in the notebook (cell `2d53ddd0`, "target recall ≥ 0.80, then maximize precision") searched for precision on a 13%-fraud validation set and reported that number as if it would hold live. Retraining the same architecture on the same 13%-fraud data, then re-running the same threshold search, reproduces the identical mismatch. The fix is scoping the precision estimate to the real deployment prevalence — which is exactly what happened here, without touching model weights.
+**Live numbers are higher than these.** The live producer is a different, simpler generator than the one behind the training CSV, so live fraud is easier to spot than test-set fraud. The pipeline measures live precision and recall against delayed ground truth (see `BENCHMARKS.md`). Quote the test-split numbers above as the model's quality; the live numbers only describe this simulator.
 
-If you want the notebook itself to report honest, live-accurate numbers going forward (instead of relying on this separate recalibration script after the fact), the fix is to change cell `2d53ddd0`'s threshold search to apply the same Bayes reprojection to 2% prevalence before picking a threshold — not to retrain.
+## 6. Why retraining wouldn't have fixed the precision gap
+
+The model's ability to separate fraud from non-fraud (AUC 0.84) was never the problem. The threshold search in the notebook ("recall ≥ 0.80, then maximize precision") measured precision on a 13%-fraud validation set and reported it as if it would hold live. Retraining the same model on the same data and repeating the same search gives the same mismatch. The fix is to estimate precision at the real deployment prevalence before choosing the threshold.
+
+(The model *was* retrained in the Dec 2026 revision, but to fix the early-stopping leak above, not the base-rate problem. Train and test AUC are 0.845 and 0.842, so the model isn't overfitting; the ceiling comes from how noisy the dataset's labels are.)

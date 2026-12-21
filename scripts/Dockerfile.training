@@ -1,0 +1,16 @@
+FROM python:3.10-slim
+
+# Everything needed to re-run the training notebook headlessly and the
+# threshold recalibration script. Versions are pinned so the saved model
+# loads in ml_service (which pins the same xgboost).
+RUN pip install --no-cache-dir \
+        xgboost==3.2.0 \
+        scikit-learn==1.7.2 \
+        pandas==2.3.3 \
+        numpy==2.2.6 \
+        matplotlib==3.10.7 \
+        seaborn==0.13.2 \
+        nbconvert==7.16.6 \
+        ipykernel==7.1.0
+
+WORKDIR /work

@@ -1,0 +1,43 @@
+{
+  "label": "target-24tps",
+  "measured_at": "2026-12-21T10:52:08+00:00",
+  "host_cpus": 2,
+  "window_seconds": 90.0,
+  "ingest_tps": 24.0,
+  "scored_tps": 24.0,
+  "scored_transactions": 2160,
+  "latency_ms_produce_to_score": {
+    "p50": 23.0,
+    "p95": 114.04999999999973,
+    "p99": 259.27999999999884,
+    "max": 445
+  },
+  "latency_ms_produce_to_clickhouse": {
+    "p50": 578.5,
+    "p95": 1102.0,
+    "p99": 1204.0499999999993,
+    "max": 1472
+  },
+  "consumer_lag_end": {
+    "feature-service-group": 0,
+    "ml-service-group": 10,
+    "evaluation-service-group": 27
+  },
+  "consumer_lag_max_during_window": {
+    "feature-service-group": 1,
+    "ml-service-group": 24,
+    "evaluation-service-group": 26
+  },
+  "evaluated_transactions": 2160,
+  "live_fraud_rate": 0.0181,
+  "live_precision": 0.2174,
+  "live_recall": 0.5128,
+  "live_f1": 0.3053,
+  "confusion": {
+    "TP": 20,
+    "FP": 72,
+    "TN": 2049,
+    "FN": 19
+  },
+  "dead_letters_during_run": 0
+}

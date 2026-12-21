@@ -1,112 +1,147 @@
+"""
+transactions.features -> XGBoost (in-process, batched) -> fraud.predictions
+
+Each poll() batch is scored with one model call. Rows are written to
+ClickHouse in micro-batches, and Kafka offsets are committed only after the
+rows they came from have been inserted (at-least-once; replays are
+deduplicated by the ReplacingMergeTree table).
+"""
+
 import json
 import os
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
-import clickhouse_connect
+import numpy as np
 import xgboost as xgb
-from kafka import KafkaConsumer
-from kafka.errors import KafkaError
+from kafka.errors import CommitFailedError
 
-KAFKA_BROKER = os.environ.get("KAFKA_BROKER", "kafka:9092")
+from common.clickhouse_utils import BatchWriter, connect_clickhouse
+from common.kafka_utils import POISON_ERRORS, DeadLetterQueue, connect_consumer, connect_producer, decode
+from common.model import iteration_range, load_booster, predict_proba
+
 TOPIC_FEATURES = os.environ.get("TOPIC_FEATURES", "transactions.features")
 GROUP_ID = "ml-service-group"
-
-CLICKHOUSE_HOST = os.environ.get("CLICKHOUSE_HOST", "clickhouse")
-CLICKHOUSE_PORT = int(os.environ.get("CLICKHOUSE_PORT", "8123"))
-
 INSTANCE_ID = os.environ.get("INSTANCE_ID", "ml-service")
 
-BATCH_SIZE = 100
-BATCH_INTERVAL = 2.0  # seconds
+BATCH_SIZE = int(os.environ.get("BATCH_SIZE", "5000"))
+BATCH_INTERVAL = float(os.environ.get("BATCH_INTERVAL", "1.0"))  # seconds
+# poll() returns after this long even with no messages, so the batch timer
+# is checked regularly and a quiet stream still flushes on time.
+POLL_TIMEOUT_MS = int(os.environ.get("POLL_TIMEOUT_MS", "200"))
 
-# Load model + metadata once at startup.
-model = xgb.Booster()
-model.load_model("fraud_model.json")
+MODEL_PATH = os.environ.get("MODEL_PATH", "fraud_model.json")
+METADATA_PATH = os.environ.get("METADATA_PATH", "model_metadata.json")
 
-with open("model_metadata.json", "r") as f:
-    metadata = json.load(f)
-    FEATURE_COLUMNS = metadata["feature_columns"]
-    OPTIMAL_THRESHOLD = metadata.get("optimal_threshold", 0.5)
-
-print(f"[{INSTANCE_ID}] Model loaded with {len(FEATURE_COLUMNS)} features, threshold={OPTIMAL_THRESHOLD}", flush=True)
-
-
-def connect_kafka_consumer():
-    for _ in range(15):
-        try:
-            return KafkaConsumer(
-                TOPIC_FEATURES,
-                bootstrap_servers=KAFKA_BROKER,
-                value_deserializer=lambda v: json.loads(v.decode("utf-8")),
-                auto_offset_reset="latest",
-                enable_auto_commit=True,
-                group_id=GROUP_ID,
-            )
-        except KafkaError:
-            print(f"[{INSTANCE_ID}] Kafka not ready, retrying...", flush=True)
-            time.sleep(2)
-    raise RuntimeError("Kafka not available")
+COLUMNS = [
+    "transaction_id",
+    "user_id",
+    "event_time",
+    "merchant",
+    "amount",
+    "fraud_probability",
+    "predicted_label",
+    "threshold",
+    "produced_at",
+    "scored_at",
+    "stored_at",  # stored_at is stamped by BatchWriter
+]
 
 
-def connect_clickhouse():
-    for _ in range(15):
-        try:
-            client = clickhouse_connect.get_client(host=CLICKHOUSE_HOST, port=CLICKHOUSE_PORT)
-            client.ping()
-            return client
-        except Exception:
-            print(f"[{INSTANCE_ID}] ClickHouse not ready, retrying...", flush=True)
-            time.sleep(2)
-    raise RuntimeError("ClickHouse not available")
+def utc(ts):
+    return datetime.fromtimestamp(ts, tz=timezone.utc)
 
 
-def predict(features):
-    row = [[features[c] for c in FEATURE_COLUMNS]]
-    dmatrix = xgb.DMatrix(row, feature_names=FEATURE_COLUMNS)
-    probability = float(model.predict(dmatrix)[0])
-    predicted_label = int(probability >= OPTIMAL_THRESHOLD)
-    return probability, predicted_label
+class Scorer:
+    def __init__(self, model_path, metadata_path):
+        self.booster = load_booster(model_path)
+        with open(metadata_path) as f:
+            metadata = json.load(f)
+        self.feature_columns = metadata["feature_columns"]
+        self.threshold = float(metadata.get("optimal_threshold", 0.5))
+
+    def describe(self):
+        return (
+            f"{self.booster.num_boosted_rounds()} trees, iteration_range={iteration_range(self.booster)}, "
+            f"{len(self.feature_columns)} features, threshold={self.threshold:.4f}"
+        )
+
+    def score(self, messages, dlq):
+        """Decode + validate a batch, score it with ONE model call. Returns [(row, msg)]."""
+        parsed, vectors = [], []
+        for msg in messages:
+            try:
+                tx = decode(msg)
+                vectors.append([float(tx[c]) for c in self.feature_columns])
+                parsed.append((msg, tx, datetime.fromisoformat(tx["timestamp"]), float(tx["produced_at"])))
+            except POISON_ERRORS as e:
+                dlq.send(msg, e)
+        if not parsed:
+            return []
+
+        dmatrix = xgb.DMatrix(np.asarray(vectors, dtype=np.float32), feature_names=self.feature_columns)
+        probabilities = predict_proba(self.booster, dmatrix)
+        scored_at = utc(time.time())
+
+        out = []
+        for (msg, tx, event_time, produced_at), p in zip(parsed, probabilities, strict=True):
+            p = float(p)
+            row = [
+                tx["transaction_id"],
+                int(tx["user_id"]),
+                event_time,
+                tx["merchant"],
+                float(tx["amount"]),
+                p,
+                int(p >= self.threshold),
+                self.threshold,
+                utc(produced_at),
+                scored_at,
+            ]
+            out.append((row, msg))
+        return out
 
 
 def main():
-    consumer = connect_kafka_consumer()
-    ch_client = connect_clickhouse()
+    scorer = Scorer(MODEL_PATH, METADATA_PATH)
+    print(f"[{INSTANCE_ID}] Model loaded: {scorer.describe()}", flush=True)
+
+    consumer = connect_consumer(TOPIC_FEATURES, GROUP_ID, INSTANCE_ID)
+    producer = connect_producer(INSTANCE_ID)
+    dlq = DeadLetterQueue(producer, "ml_service", INSTANCE_ID)
+    writer = BatchWriter(
+        connect_clickhouse(INSTANCE_ID),
+        "fraud.predictions",
+        COLUMNS,
+        INSTANCE_ID,
+        max_rows=BATCH_SIZE,
+        max_age_seconds=BATCH_INTERVAL,
+        stamp_flush_time=True,
+    )
 
     print(f"[{INSTANCE_ID}] ML inference service started, waiting for enriched transactions...", flush=True)
 
-    buffer = []
-    columns = ["transaction_id", "timestamp", "merchant", "amount", "fraud_probability", "predicted_label"]
+    uncommitted = False
+    while True:
+        batch = consumer.poll(timeout_ms=POLL_TIMEOUT_MS)
+        for messages in batch.values():
+            uncommitted = True
+            for row, msg in scorer.score(messages, dlq):
+                writer.add(row, msg)
 
-    last_flush = time.time()
+        if writer.due():
+            writer.flush()
 
-    def flush():
-        nonlocal buffer, last_flush
-        if buffer:
-            ch_client.insert("fraud.predictions", buffer, column_names=columns)
-            print(f"[{INSTANCE_ID}] Inserted {len(buffer)} predictions into ClickHouse", flush=True)
-            buffer = []
-        last_flush = time.time()
-
-    for msg in consumer:
-        tx = msg.value
-        try:
-            probability, predicted_label = predict(tx)
-            row = [
-                tx["transaction_id"],
-                datetime.fromisoformat(tx["timestamp"]),
-                tx["merchant"],
-                tx["amount"],
-                probability,
-                predicted_label,
-            ]
-            buffer.append(row)
-        except Exception as e:
-            print(f"[{INSTANCE_ID}] Error processing transaction: {e}", flush=True)
-            continue
-
-        if len(buffer) >= BATCH_SIZE or (time.time() - last_flush) >= BATCH_INTERVAL:
-            flush()
+        # Commit only what is durable: everything polled so far is in
+        # ClickHouse or on the DLQ topic. While rows are still buffered we are
+        # mid-batch, so the commit waits.
+        if uncommitted and not len(writer):
+            producer.flush()
+            try:
+                consumer.commit()
+            except CommitFailedError as e:
+                print(f"[{INSTANCE_ID}] Commit skipped after rebalance: {e}", flush=True)
+            uncommitted = False
 
 
 if __name__ == "__main__":
